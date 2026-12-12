@@ -597,7 +597,7 @@
             </h3>
             <p class="text-[11px] text-slate-500">문법·관사 지적 ZERO · 구조·자연스러움·원어민 3문장 집중</p>
           </div>
-          <span id="geminiModelBadge" title="1순위: gemini-4-hydrogen · 404/429 오류 시 gemini-3.8-flash 자동 폴백"
+          <span id="geminiModelBadge" title="3단계 자동 폴백: gemini-4-hydrogen → gemini-3.8-flash → gemini-3.5-flash-lite"
             class="shrink-0 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-extrabold border border-emerald-200/70">
             gemini-4-hydrogen
           </span>
@@ -1794,12 +1794,11 @@
       };
 
       /* =========================================================
-         5. Gemini API 호출 (1순위: gemini-4-hydrogen / 자동 폴백: gemini-3.8-flash)
+         5. Gemini API 호출 (3단계 자동 폴백: gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.5-flash-lite)
             & AI 데일리 커리큘럼 생성 / 오프라인 Fallback 15세트 로직
          ========================================================= */
-      const GEMINI_PRIMARY_MODEL = 'gemini-4-hydrogen';
-      const GEMINI_FALLBACK_MODEL = 'gemini-3.8-flash';
-      const GEMINI_MODELS = [GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL];
+      const GEMINI_MODELS = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+      const GEMINI_PRIMARY_MODEL = GEMINI_MODELS[0];
 
       function updateGeminiModelBadge(modelName, usedFallback = false) {
         if (!els.geminiModelBadge) return;
@@ -1812,12 +1811,25 @@
         }
       }
 
-      async function callGeminiWithFallback({ apiKey, body, timeoutMs = 20000, onFallback }) {
-        let lastError = null;
+      function isRetryableGeminiError(httpStatus, errStatus = '', errMsg = '') {
+        const retryableHttp = [403, 404, 429, 500, 503];
+        const retryableRpc = ['NOT_FOUND', 'RESOURCE_EXHAUSTED', 'PERMISSION_DENIED', 'INTERNAL', 'UNAVAILABLE', 'DEADLINE_EXCEEDED'];
+        const lowerMsg = String(errMsg || '').toLowerCase();
+        const hasDemandKeyword =
+          lowerMsg.includes('high demand') ||
+          lowerMsg.includes('overloaded') ||
+          lowerMsg.includes('temporarily unavailable');
+
+        return retryableHttp.includes(httpStatus) || retryableRpc.includes(errStatus) || hasDemandKeyword;
+      }
+
+      async function callGeminiWithFallback({ apiKey, body, timeoutMs = 18000, onFallback }) {
+        const failures = [];
 
         for (let i = 0; i < GEMINI_MODELS.length; i++) {
           const model = GEMINI_MODELS[i];
           const isFallback = i > 0;
+          const hasNextModel = i < GEMINI_MODELS.length - 1;
           const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
           const controller = new AbortController();
@@ -1842,32 +1854,50 @@
 
             const errStatus = data?.error?.status || '';
             const errMsg = data?.error?.message || `HTTP ${res.status} 오류`;
-            const shouldFallback =
-              i < GEMINI_MODELS.length - 1 &&
-              (res.status === 404 ||
-                res.status === 429 ||
-                res.status === 403 ||
-                errStatus === 'NOT_FOUND' ||
-                errStatus === 'RESOURCE_EXHAUSTED' ||
-                errStatus === 'PERMISSION_DENIED');
+            const retryable = isRetryableGeminiError(res.status, errStatus, errMsg);
 
-            if (shouldFallback) {
-              console.warn(`[Gemini] ${model} failed (${res.status} ${errStatus}): ${errMsg}. Retrying with ${GEMINI_MODELS[i + 1]}...`);
+            failures.push({ model, status: res.status, message: errMsg, retryable });
+
+            if (retryable && hasNextModel) {
+              const nextModel = GEMINI_MODELS[i + 1];
+              console.warn(`[Gemini] ${model} failed (${res.status} ${errStatus}): ${errMsg}. Falling back to ${nextModel}...`);
               if (typeof onFallback === 'function') {
-                onFallback(res.status, GEMINI_MODELS[i + 1]);
+                onFallback(model, res.status, nextModel, i + 1);
               }
               continue;
             }
 
-            throw new Error(errMsg);
+            // 재시도 불가능한 영구 오류(예: 400 잘못된 API 키 등)는 즉시 중단
+            if (!retryable) {
+              const fatalErr = new Error(errMsg);
+              fatalErr.isPermanent = true;
+              fatalErr.httpStatus = res.status;
+              throw fatalErr;
+            }
           } catch (err) {
             clearTimeout(timeoutId);
-            lastError = err;
-            throw err;
+            if (err.isPermanent) throw err;
+
+            const isTimeout = err.name === 'AbortError';
+            const reason = isTimeout ? '시간 초과' : (err.message || '네트워크 오류');
+            failures.push({ model, status: isTimeout ? 'TIMEOUT' : 'NETWORK', message: reason, retryable: true });
+
+            if (hasNextModel) {
+              const nextModel = GEMINI_MODELS[i + 1];
+              console.warn(`[Gemini] ${model} exception (${reason}). Falling back to ${nextModel}...`);
+              if (typeof onFallback === 'function') {
+                onFallback(model, isTimeout ? '시간 초과' : '연결 오류', nextModel, i + 1);
+              }
+              continue;
+            }
           }
         }
 
-        throw lastError || new Error('Gemini API 호출에 실패했습니다.');
+        const summary = failures.map(f => `${f.model}(${f.status})`).join(' → ');
+        const allFailedErr = new Error(`3개 모델 모두 일시적 오류: ${summary}`);
+        allFailedErr.allModelsFailed = true;
+        allFailedErr.failures = failures;
+        throw allFailedErr;
       }
 
       function showGenNotice(msg, tone = 'info') {
@@ -2017,10 +2047,10 @@ ${recentHistoryText}`;
           const { data, modelUsed, usedFallback } = await callGeminiWithFallback({
             apiKey,
             timeoutMs: 18000,
-            onFallback: (status, nextModel) => {
-              els.genBtnLabel.textContent = `${status} 오류 감지 → ${nextModel}로 자동 재시도 중...`;
+            onFallback: (failedModel, status, nextModel) => {
+              els.genBtnLabel.textContent = `${failedModel}(${status}) → ${nextModel}로 자동 재시도 중...`;
               if (els.questionLoadingLabel) {
-                els.questionLoadingLabel.textContent = `🔄 ${GEMINI_PRIMARY_MODEL} 응답 제한(${status}) → ${nextModel}로 자동 재시도 중...`;
+                els.questionLoadingLabel.textContent = `🔄 ${failedModel} 혼잡/오류(${status}) → ${nextModel}로 자동 전환 중...`;
               }
             },
             body: {
@@ -2124,14 +2154,22 @@ ${recentHistoryText}`;
           );
           return newItem;
         } catch (err) {
-          console.warn('AI curriculum generation failed, falling back to offline 15 sets:', err);
+          console.warn('AI curriculum generation failed:', err);
+          // 세 모델이 모두 일시적 오류/혼잡일 때만 오프라인 기본 15세트로 자동 전환
+          if (err.isPermanent) {
+            showGenNotice(
+              `API 키 또는 요청 오류(${err.message})로 생성에 실패했습니다. 하단의 Gemini API Key를 확인해 주세요.`,
+              'warn'
+            );
+            return state.activeItem;
+          }
           const { item } = pickUnseenFallbackSet(filterMode);
           if (isDailyAuto && !getCachedDailyCurriculum()) {
             saveDailyCurriculum(item);
           }
           applyActiveCurriculum(item, true);
           showGenNotice(
-            `AI 연결 실패(${err.name === 'AbortError' ? '응답 시간 초과' : err.message}) → 오프라인 기본 15세트로 자동 전환되었습니다.`,
+            `AI 3단계 모델 모두 일시적 오류(${err.message}) → 오프라인 기본 15세트로 자동 전환되었습니다.`,
             'warn'
           );
           return item;
@@ -2914,13 +2952,13 @@ ${recentHistoryText}`;
       }
 
       /* =========================================================
-         12. '완벽주의 타파' Gemini AI 코치 피드백 (gemini-4-hydrogen -> gemini-3.8-flash)
+         12. '완벽주의 타파' Gemini AI 코치 피드백 (3단계 자동 폴백)
          ========================================================= */
       function initApiKey() {
         const saved = localStorage.getItem(LS_KEYS.API_KEY) || '';
         if (saved) {
           els.apiKeyInput.value = saved;
-          els.apiKeyStatus.textContent = `✅ API Key 저장됨 · ${GEMINI_PRIMARY_MODEL} (폴백: ${GEMINI_FALLBACK_MODEL}) 활성화`;
+          els.apiKeyStatus.textContent = `✅ API Key 저장됨 · 3단계 폴백 (${GEMINI_MODELS.join(' → ')})`;
           els.apiKeyStatus.className = 'text-[10px] text-emerald-600 font-semibold mt-1.5';
         } else {
           els.apiKeyStatus.textContent = '키가 없으면 오프라인 기본 15세트로 작동합니다. 키는 내 기기(localStorage)에만 저장됩니다.';
@@ -2978,8 +3016,8 @@ ${recentHistoryText}`;
           const { data } = await callGeminiWithFallback({
             apiKey,
             timeoutMs: 22000,
-            onFallback: (status, nextModel) => {
-              els.feedbackBtnText.textContent = `응답 제한(${status}) → ${nextModel}로 자동 재시도 중...`;
+            onFallback: (failedModel, status, nextModel) => {
+              els.feedbackBtnText.textContent = `${failedModel}(${status}) → ${nextModel}로 자동 재시도 중...`;
             },
             body: {
               systemInstruction: { parts: [{ text: systemInstruction }] },
